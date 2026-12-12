@@ -1,0 +1,21 @@
+{
+  "host": "127.0.0.1",
+  "port": 8765,
+  "state_dir": "state",
+  "master_token": "CHANGE_ME_MASTER_TOKEN_MIN_32_CHARS",
+  "sandbox_token": "CHANGE_ME_SANDBOX_TOKEN_MIN_32_CHARS",
+  "sandbox_allowlist": [
+    "sandbox_ping",
+    "inbox_read",
+    "inbox_ack"
+  ],
+  "max_body_bytes": 131072,
+  "max_batch_size": 10,
+  "max_message_chars": 2000,
+  "rate_limit": {
+    "max_failures": 10,
+    "window_seconds": 300,
+    "lockout_seconds": 600,
+    "max_tracked_ips": 4096
+  }
+}
