@@ -163,6 +163,14 @@ curl -sS -X POST http://127.0.0.1:8765/mcp/sandbox \
 
 ---
 
+## ☕ Support
+
+If you find this project useful, consider supporting my work on **Ko-fi**:
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/abraaolucas)
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
