@@ -171,6 +171,26 @@ If you find this project useful, consider supporting my work on **Ko-fi**:
 
 ---
 
+## 🖼️ Multimodal Image Support (v1.1.0)
+
+The sandbox supports official **MCP multimodal image content blocks** (`type: "image"`, `mimeType`, base64 `data`) with defense-in-depth validation:
+- **`sandbox_send_image`**: accepts base64-encoded **PNG, JPEG, or WebP** up to **2 MiB**, validates real magic bytes (blocking SVG/HTML/executables), and stores files under `state/images/` with `0600` permissions.
+- **`sandbox_get_image`**: returns an official MCP `{"type": "image", "data": "<base64>", "mimeType": "..."}` block by strict ID regex (`^img_[0-9a-f]{12}$`, preventing path traversal) or lists available IDs via `image_id: "list"`.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8765/mcp/sandbox \
+  -H "Authorization: Bearer YOUR_SANDBOX_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": {"name": "sandbox_get_image", "arguments": {"image_id": "list"}}
+  }'
+```
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).

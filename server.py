@@ -9,6 +9,7 @@ built-in isolated FIFO inbox with secret redaction and append-only auditing.
 
 from __future__ import annotations
 
+import base64
 import hmac
 import ipaddress
 import json
@@ -17,6 +18,7 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,13 +28,32 @@ from aiohttp import web
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "zenith-mcp-sandbox"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 
-DEFAULT_MAX_BODY_BYTES = 128 * 1024  # 128 KB
+DEFAULT_MAX_BODY_BYTES = 3 * 1024 * 1024  # 3 MiB ceiling (supports 2 MiB base64 images)
+DEFAULT_MAX_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MiB decoded binary image cap
 DEFAULT_MAX_BATCH_SIZE = 10
 DEFAULT_MAX_TRACKED_IPS = 4096
 DEFAULT_MAX_MESSAGE_CHARS = 2000
-DEFAULT_SANDBOX_ALLOWLIST = ["sandbox_ping", "inbox_read", "inbox_ack"]
+DEFAULT_SANDBOX_ALLOWLIST = [
+    "sandbox_ping",
+    "inbox_read",
+    "inbox_ack",
+    "sandbox_send_image",
+    "sandbox_get_image",
+]
+IMAGE_ID_RE = re.compile(r"^img_[0-9a-f]{12}$")
+
+
+def detect_image_mime(raw: bytes) -> tuple[str | None, str | None]:
+    """Strict magic-byte validation: accepts ONLY valid PNG, JPEG, or WebP."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", "jpg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    return None, None
 
 # Patterns redacted from inbox payloads and audit entries
 SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -253,6 +274,68 @@ class IsolatedStore:
                 os.close(fd)
             ensure_file_mode_600(self.audit_path)
 
+    def save_image(self, image_base64: str, caption: str = "", max_bytes: int = DEFAULT_MAX_IMAGE_BYTES) -> dict[str, Any]:
+        if not isinstance(image_base64, str) or not image_base64.strip():
+            return {"ok": False, "error": "image_base64 is required"}
+        b64 = image_base64.strip()
+        if "," in b64[:80] and b64[:12].lower().startswith("data:image/"):
+            b64 = b64.split(",", 1)[1].strip()
+        if len(b64) > (max_bytes * 4 // 3) + 64:
+            return {"ok": False, "error": f"Image exceeds maximum size of {max_bytes} bytes"}
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except Exception:
+            return {"ok": False, "error": "Invalid base64 image payload"}
+        if not raw or len(raw) > max_bytes:
+            return {"ok": False, "error": f"Decoded image is empty or exceeds {max_bytes} bytes"}
+
+        mime, ext = detect_image_mime(raw)
+        if not mime or not ext:
+            return {"ok": False, "error": "Unsupported format: only valid PNG, JPEG, or WebP magic bytes are accepted"}
+
+        cap = redact_secrets(str(caption or ""))[:300].strip()
+        img_id = f"img_{uuid.uuid4().hex[:12]}"
+        images_dir = self.state_dir / "images"
+        with self._lock:
+            images_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(images_dir, 0o700)
+            except OSError:
+                pass
+            out_path = images_dir / f"{img_id}.{ext}"
+            out_path.write_bytes(raw)
+            ensure_file_mode_600(out_path)
+        return {"ok": True, "id": img_id, "mimeType": mime, "bytes": len(raw), "caption": cap}
+
+    def list_images(self) -> list[str]:
+        images_dir = self.state_dir / "images"
+        if not images_dir.exists():
+            return []
+        out = []
+        for f in sorted(images_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)[:50]:
+            if f.is_file() and IMAGE_ID_RE.match(f.stem):
+                out.append(f.stem)
+        return out
+
+    def load_image(self, image_id: str, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES) -> tuple[bytes | None, str | None, str | None]:
+        key = str(image_id or "").strip()
+        if not IMAGE_ID_RE.match(key):
+            return None, None, "Invalid image_id format (expected img_<12hex>)"
+        images_dir = self.state_dir / "images"
+        if not images_dir.exists():
+            return None, None, f"Image '{key}' not found"
+        for ext in ("png", "jpg", "webp"):
+            cand = images_dir / f"{key}.{ext}"
+            if cand.is_file():
+                raw = cand.read_bytes()
+                if len(raw) > max_bytes:
+                    return None, None, "Image exceeds max return size"
+                mime, _ = detect_image_mime(raw)
+                if not mime:
+                    return None, None, "Image failed magic-byte verification"
+                return raw, mime, None
+        return None, None, f"Image '{key}' not found"
+
 
 TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     "sandbox_ping": {
@@ -296,6 +379,40 @@ TOOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 }
             },
             "required": ["ids"],
+            "additionalProperties": False,
+        },
+    },
+    "sandbox_send_image": {
+        "name": "sandbox_send_image",
+        "description": "Upload a base64-encoded PNG, JPEG, or WebP image (max 2 MiB) into the isolated image store with strict magic-byte validation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_base64": {
+                    "type": "string",
+                    "description": "Base64-encoded PNG/JPEG/WebP image (with or without data URI prefix).",
+                },
+                "caption": {
+                    "type": "string",
+                    "description": "Optional short caption (max 300 chars).",
+                },
+            },
+            "required": ["image_base64"],
+            "additionalProperties": False,
+        },
+    },
+    "sandbox_get_image": {
+        "name": "sandbox_get_image",
+        "description": "Retrieve a stored image as an official MCP multimodal image content block (type='image'), or pass image_id='list' to list stored image IDs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_id": {
+                    "type": "string",
+                    "description": "Image ID ('list' or 'img_<12hex>').",
+                }
+            },
+            "required": ["image_id"],
             "additionalProperties": False,
         },
     },
@@ -438,6 +555,36 @@ class MCPGateway:
                     "isError": True,
                 }
             payload = self.store.ack_inbox(ids=ids)
+        elif name == "sandbox_send_image":
+            payload = self.store.save_image(
+                image_base64=arguments.get("image_base64", ""),
+                caption=arguments.get("caption", ""),
+            )
+            if not payload.get("ok"):
+                self.store.append_audit({"event": "tool_error", "mode": mode, "client_ip": client_ip, "tool": name})
+                return {
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                    "isError": True,
+                }
+        elif name == "sandbox_get_image":
+            image_id = str(arguments.get("image_id", "list")).strip()
+            if not image_id or image_id == "list":
+                payload = {"ok": True, "images": self.store.list_images()}
+            else:
+                raw, mime, err = self.store.load_image(image_id)
+                if err or raw is None or mime is None:
+                    return {
+                        "content": [{"type": "text", "text": json.dumps({"ok": False, "error": err}, ensure_ascii=False)}],
+                        "isError": True,
+                    }
+                self.store.append_audit({"event": "tool_call", "mode": mode, "client_ip": client_ip, "tool": name, "status": "ok"})
+                return {
+                    "content": [
+                        {"type": "text", "text": f"Image '{image_id}' ({mime}, {len(raw)} bytes)"},
+                        {"type": "image", "data": base64.b64encode(raw).decode("ascii"), "mimeType": mime},
+                    ],
+                    "isError": False,
+                }
         else:
             return {
                 "content": [{"type": "text", "text": json.dumps({"error": f"Unknown tool '{name}'"})}],

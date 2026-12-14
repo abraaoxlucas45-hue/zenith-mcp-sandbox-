@@ -7,9 +7,11 @@
   "sandbox_allowlist": [
     "sandbox_ping",
     "inbox_read",
-    "inbox_ack"
+    "inbox_ack",
+    "sandbox_send_image",
+    "sandbox_get_image"
   ],
-  "max_body_bytes": 131072,
+  "max_body_bytes": 3145728,
   "max_batch_size": 10,
   "max_message_chars": 2000,
   "rate_limit": {
